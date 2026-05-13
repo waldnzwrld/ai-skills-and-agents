@@ -24,6 +24,10 @@ for tool in "${TOOLS[@]}"; do
   mkdir -p "$HOME/.$tool"
 done
 
+require_dir "$REPO_ROOT/local/bin"
+mkdir -p "$HOME/.local/bin"
+rsync -a --delete "$REPO_ROOT/local/bin/" "$HOME/.local/bin/"
+
 for tool in "${TOOLS[@]}"; do
   src_agents="$REPO_ROOT/$tool/agents"
   dst_agents="$HOME/.$tool/agents"
@@ -42,4 +46,4 @@ for tool in "${TOOLS[@]}"; do
   rsync -a --delete "$REPO_ROOT/agent-skills/" "$HOME/.$tool/skills/"
 done
 
-echo "Setup complete: agents and skills copied from ${REPO_ROOT} into ${HOME} (${TOOLS[*]})"
+echo "Setup complete: local/bin, agents, and skills copied from ${REPO_ROOT} into ${HOME} (${TOOLS[*]})"

@@ -6,7 +6,8 @@ This repository holds portable **agent definitions** and **shared skills** you c
 
 - **`agent-skills/`** — Skill packs (markdown instructions, hooks metadata, and so on) used across tools. The installer **copies** this tree to `~/.agent-skills` and also **copies** the same tree into each tool’s `~/.*/skills/` directory so every tool has real files (not symlinks).
 - **`claude/`**, **`copilot/`**, **`cursor/`** — Each contains an `agents/` directory for that ecosystem. The installer **copies** each `agents/` tree into `~/.claude`, `~/.copilot`, or `~/.cursor` respectively.
-- **`setup.sh`** — Creates `~/.claude`, `~/.copilot`, and `~/.cursor` if needed, then syncs agents and skills from the clone into those homes. The repository copy is left unchanged so you can pull updates and re-run the script to refresh your installs.
+- **`local/bin/`** — Helper executables meant to live in `~/.local/bin/`. The installer **copies** this directory into `~/.local/bin/` so the local helper commands are installed alongside the agent and skill files.
+- **`setup.sh`** — Creates `~/.claude`, `~/.copilot`, and `~/.cursor` if needed, ensures `~/.local/bin/` exists, then syncs agents, shared skills, and local helper executables from the clone into those homes. The repository copy is left unchanged so you can pull updates and re-run the script to refresh your installs.
 
 ## How to use it
 
@@ -23,7 +24,7 @@ This repository holds portable **agent definitions** and **shared skills** you c
    ./setup.sh
    ```
 
-Re-running `./setup.sh` after `git pull` updates the files under `~/.agent-skills`, each `~/.*/skills/`, and each `~/.*/agents/` to match the repo. `rsync` is used with `--delete`, so files you removed from the repo are also removed from those destination trees (they are mirrors of the repo subtrees, not merge-only overlays).
+Re-running `./setup.sh` after `git pull` updates the files under `~/.local/bin/`, `~/.agent-skills`, each `~/.*/skills/`, and each `~/.*/agents/` to match the repo. `rsync` is used with `--delete`, so files you removed from the repo are also removed from those destination trees (they are mirrors of the repo subtrees, not merge-only overlays).
 
 ## Requirements
 
