@@ -33,13 +33,43 @@ GUARDRAIL_PROMPT = (
     "for surfacing changed files in the editor after consolidation."
 )
 
-MODEL_ALIASES = {
+CLAUDE_MODEL_ALIASES = {
     "haiku":  "claude-haiku-4-5-20251001",
     "sonnet": "claude-sonnet-4-6",
     "opus":   "claude-opus-4-7",
 }
 
-AGENTS_DIR = Path.home() / ".claude" / "agents"
+BUILTIN_RUNTIMES = {"claude", "copilot", "cursor"}
+WORKTREE_RUNTIME_ENV = "WORKTREE_MANAGER_RUNTIME"
+ORCHESTRATOR_AGENTS = {"worktree-orchestrator"}
+RUNTIME_AGENT_SPECS = {
+    "claude": {
+        "dir": Path.home() / ".claude" / "agents",
+        "suffix": ".md",
+    },
+    "copilot": {
+        "dir": Path.home() / ".copilot" / "agents",
+        "suffix": ".agent.md",
+    },
+    "cursor": {
+        "dir": Path.home() / ".cursor" / "agents",
+        "suffix": ".md",
+    },
+}
+RUNTIME_MODEL_DEFAULTS = {
+    "claude": {
+        "orchestrator": "claude-opus-4-7",
+        "worker": "claude-haiku-4-5-20251001",
+    },
+    "copilot": {
+        "orchestrator": "claude-opus-4-7",
+        "worker": "gpt-5.4",
+    },
+    "cursor": {
+        "orchestrator": "claude-opus-4-7-high",
+        "worker": "gpt-5.4-medium",
+    },
+}
 
 
 # ── state ──────────────────────────────────────────────────────────────────────
@@ -187,16 +217,64 @@ def check_and_mark_stalls(state):
 
 # ── agent launch ───────────────────────────────────────────────────────────────
 
-def _resolve_model(model):
-    """Expand shorthand (haiku/sonnet/opus) to full model ID, or pass through a full ID."""
+def detect_active_runtime():
+    """Infer the CLI runtime that launched the current session."""
+    forced_runtime = os.environ.get(WORKTREE_RUNTIME_ENV)
+    if forced_runtime in BUILTIN_RUNTIMES:
+        return forced_runtime
+    if os.environ.get("COPILOT_CLI") == "1":
+        return "copilot"
+    if os.environ.get("CURSOR_AGENT") or os.environ.get("CURSOR_CLI") == "1":
+        return "cursor"
+    return "claude"
+
+
+def is_custom_agent(agent):
+    return bool(agent) and agent not in ("auto", "current") and agent not in BUILTIN_RUNTIMES
+
+
+def agent_role(agent):
+    return "orchestrator" if agent in ORCHESTRATOR_AGENTS else "worker"
+
+
+def default_model_for(runtime, agent):
+    return RUNTIME_MODEL_DEFAULTS.get(runtime, {}).get(agent_role(agent))
+
+
+def resolve_runtime(agent):
+    """Resolve runtime selectors and keep custom agents on the active runtime."""
+    if not agent or agent in ("auto", "current"):
+        return detect_active_runtime()
+    if agent in BUILTIN_RUNTIMES:
+        return agent
+    return detect_active_runtime()
+
+
+def _resolve_model(agent, model):
+    """Normalize model aliases for runtimes that support shorthand locally."""
     if not model:
         return None
-    return MODEL_ALIASES.get(model.lower(), model)
+    if agent == "claude":
+        return CLAUDE_MODEL_ALIASES.get(model.lower(), model)
+    return model
 
 
-def _load_agent_def(agent_name):
-    """Read ~/.claude/agents/<name>.md. Returns (system_prompt_body, model_from_frontmatter)."""
-    agent_file = AGENTS_DIR / f"{agent_name}.md"
+def _agent_file(runtime, agent_name):
+    spec = RUNTIME_AGENT_SPECS.get(runtime)
+    if not spec:
+        return None
+    return spec["dir"] / f"{agent_name}{spec['suffix']}"
+
+
+def _agent_exists_any_runtime(agent_name):
+    return any(_agent_file(runtime, agent_name).exists() for runtime in RUNTIME_AGENT_SPECS)
+
+
+def _load_agent_def(runtime, agent_name):
+    """Read the runtime-specific agent definition. Returns (system_prompt_body, model_from_frontmatter)."""
+    agent_file = _agent_file(runtime, agent_name)
+    if agent_file is None:
+        return None, None
     if not agent_file.exists():
         return None, None
     content = agent_file.read_text()
@@ -216,25 +294,75 @@ def _load_agent_def(agent_name):
     return body, model
 
 
-def build_agent_cmd(agent, task, model=None):
-    if agent == "cursor":
-        return ["cursor-agent", task]
-    if agent == "copilot":
-        return ["gh", "copilot", "suggest", "-t", "shell", task]
+def _build_task_prompt(task, system_prompt=None):
+    parts = []
+    if system_prompt:
+        parts.append(system_prompt)
+    parts.append(task)
+    return "\n\n".join(parts)
 
-    # For "claude" or any named agent definition in ~/.claude/agents/
-    agent_body, file_model = (None, None) if agent == "claude" else _load_agent_def(agent)
-    if agent != "claude" and agent_body is None:
-        # Unknown custom agent — attempt to run as a bare command
-        return [agent, task]
 
-    effective_model = _resolve_model(model or file_model)
+def build_attach_cmd(runtime, model=None):
+    runtime = resolve_runtime(runtime)
+    effective_model = _resolve_model(runtime, model)
 
-    # Prepend agent definition body before the guardrail so the agent's
-    # persona/instructions come first, guardrail constraints come last.
+    if runtime == "copilot":
+        cmd = ["copilot"]
+        if effective_model:
+            cmd += ["--model", effective_model]
+        return cmd
+
+    if runtime == "cursor":
+        cmd = ["cursor-agent"]
+        if effective_model:
+            cmd += ["--model", effective_model]
+        return cmd
+
+    if runtime == "claude":
+        cmd = ["claude"]
+        if effective_model:
+            cmd += ["--model", effective_model]
+        return cmd
+
+    raise ValueError(f"unsupported runtime: {runtime}")
+
+
+def build_agent_cmd(runtime, agent, task, model=None):
+    runtime = resolve_runtime(runtime or agent)
+    custom_agent = agent if is_custom_agent(agent) else None
+    agent_body = None
+    file_model = None
+    if custom_agent:
+        agent_body, file_model = _load_agent_def(runtime, custom_agent)
+        if agent_body is None:
+            if _agent_exists_any_runtime(custom_agent):
+                raise RuntimeError(
+                    f"agent '{custom_agent}' has no definition for runtime '{runtime}'"
+                )
+            # Unknown custom agent — attempt to run as a bare command
+            return [custom_agent, task]
+
     system_prompt = (
         (agent_body + "\n\n" + GUARDRAIL_PROMPT) if agent_body else GUARDRAIL_PROMPT
     )
+    effective_model = _resolve_model(
+        runtime,
+        model or default_model_for(runtime, agent) or file_model,
+    )
+
+    if runtime == "cursor":
+        cmd = ["cursor-agent", "--print", "--force"]
+        if effective_model:
+            cmd += ["--model", effective_model]
+        cmd.append(_build_task_prompt(task, system_prompt))
+        return cmd
+
+    if runtime == "copilot":
+        cmd = ["copilot", "--allow-all", "--no-ask-user"]
+        if effective_model:
+            cmd += ["--model", effective_model]
+        cmd += ["-p", _build_task_prompt(task, system_prompt)]
+        return cmd
 
     cmd = [
         "claude",
@@ -265,7 +393,8 @@ def launch_worktree(wt):
     )
 
     # Build the agent command with proper quoting
-    agent_cmd_parts = build_agent_cmd(wt["agent"], wt["task"], wt.get("model"))
+    runtime = wt.get("runtime") or resolve_runtime(wt.get("agent"))
+    agent_cmd_parts = build_agent_cmd(runtime, wt.get("agent"), wt["task"], wt.get("model"))
     quoted_cmd = " ".join(shlex.quote(a) for a in agent_cmd_parts)
 
     # Write launcher script
@@ -274,6 +403,7 @@ def launch_worktree(wt):
         "set -eo pipefail\n"
         f"exec > >(tee -a {shlex.quote(str(log_file))}) 2>&1\n"
         f"cd {shlex.quote(wt_path)}\n"
+        f"export {WORKTREE_RUNTIME_ENV}={shlex.quote(runtime)}\n"
         f"{quoted_cmd}\n"
         "EXIT_CODE=$?\n"
         f"{shlex.quote(manager_bin)} _complete {shlex.quote(wt_id)} $EXIT_CODE\n"
@@ -343,6 +473,7 @@ def cmd_create(args):
         state = load_state()
         active = sum(1 for w in state["worktrees"] if w["status"] in ("running", "queued"))
         status = "queued" if active >= MAX_WORKTREES else "pending"
+        effective_runtime = resolve_runtime(args.agent)
 
         entry = {
             "id": wt_id,
@@ -353,6 +484,7 @@ def cmd_create(args):
             "repo": repo,
             "base_branch": base_branch,
             "agent": args.agent,
+            "runtime": effective_runtime,
             "model": args.model,
             "tmux_session": wt_id,
             "status": status,
@@ -384,6 +516,8 @@ def cmd_create(args):
     print(f"STARTED  {wt_id}")
     print(f"  task:    {args.task}")
     print(f"  branch:  {branch}")
+    print(f"  agent:   {entry['agent']}")
+    print(f"  runtime: {entry['runtime']}")
     print(f"  session: {wt_id}  →  tmux attach -t {wt_id}")
     print(f"  log:     {LOGS_DIR}/{wt_id}.log")
 
@@ -486,7 +620,8 @@ def cmd_attach(args):
         print(f"Worktree {args.id} is '{wt['status']}'. Launching interactive session in worktree dir.")
         print(f"  Path: {wt_path}")
         os.chdir(wt_path)
-        os.execlp("claude", "claude")
+        cmd = build_attach_cmd(wt.get("runtime") or wt.get("agent"), wt.get("model"))
+        os.execvp(cmd[0], cmd)
 
     print(f"Worktree {args.id} has status '{wt['status']}' — nothing to attach to.")
 
@@ -719,10 +854,10 @@ def main():
 
     p = sub.add_parser("create", help="Create a worktree and launch an agent")
     p.add_argument("task", help="Task description (passed as initial prompt to agent)")
-    p.add_argument("--agent", default="claude",
-                   help="Agent to use: claude, cursor, copilot, or a custom name that maps to ~/.claude/agents/<name>.md (default: claude)")
+    p.add_argument("--agent", default="current",
+                   help="Runtime or custom agent prompt name: current, claude, cursor, copilot, or a runtime-specific agent file in ~/.claude/agents, ~/.copilot/agents, or ~/.cursor/agents. Custom names run on the active runtime (default: current runtime).")
     p.add_argument("--model", default=None,
-                   help="Model override: haiku, sonnet, opus, or a full model ID. Overrides the model in the agent definition frontmatter.")
+                   help="Model override passed to the selected runtime. Claude accepts haiku/sonnet/opus aliases or a full model ID.")
     p.add_argument("--repo", default=None, help="Path to git repo (default: cwd)")
     p.add_argument("--branch", default=None, help="Override branch name (default: feat/<slug>)")
 
