@@ -26,8 +26,20 @@ GUARDRAIL_PROMPT = (
     "(1) git reset --hard, git push --force, or git branch -D; "
     "(2) rm -rf or bulk deletion of files/directories outside your worktree scope; "
     "(3) database schema changes (ALTER TABLE, DROP TABLE, migrations); "
-    "(4) writes to external services (API mutations, emails, webhooks, publishing)."
+    "(4) writes to external services (API mutations, emails, webhooks, publishing). "
+    "IMPORTANT: Do NOT call the open-in-nvim, save-buffer, get-open-buffers, or any other Neovim "
+    "integration skill. You are running headlessly in a background tmux session — invoking these "
+    "skills will open empty, unusable buffers in the user's editor. The orchestrator is responsible "
+    "for surfacing changed files in the editor after consolidation."
 )
+
+MODEL_ALIASES = {
+    "haiku":  "claude-haiku-4-5-20251001",
+    "sonnet": "claude-sonnet-4-6",
+    "opus":   "claude-opus-4-7",
+}
+
+AGENTS_DIR = Path.home() / ".claude" / "agents"
 
 
 # ── state ──────────────────────────────────────────────────────────────────────
@@ -43,7 +55,12 @@ def load_state():
     if not STATE_FILE.exists():
         return {"version": 1, "worktrees": []}
     with open(STATE_FILE) as f:
-        return json.load(f)
+        state = json.load(f)
+    for wt in state.get("worktrees", []):
+        repo = wt.get("repo")
+        if repo:
+            wt["repo"] = canonical_repo_root(repo)
+    return state
 
 
 def save_state(state):
@@ -79,6 +96,44 @@ def git_root(path=None):
         return r.stdout.strip()
     except subprocess.CalledProcessError:
         return None
+
+
+def git_common_dir(path=None):
+    try:
+        r = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True, text=True,
+            cwd=path or ".", check=True,
+        )
+        return r.stdout.strip()
+    except subprocess.CalledProcessError:
+        return None
+
+
+def canonical_repo_root(path):
+    abs_path = os.path.abspath(path)
+    marker = f"{os.sep}.worktrees{os.sep}"
+    prefix, _, _ = abs_path.partition(marker)
+    fallback = prefix or abs_path
+
+    common_dir = git_common_dir(path)
+    if not common_dir:
+        return fallback
+
+    common_path = Path(common_dir)
+    if common_path.name == ".git":
+        return str(common_path.parent)
+    return fallback
+
+
+def repo_cwd(wt):
+    repo = wt.get("repo")
+    if repo:
+        return canonical_repo_root(repo)
+    path = wt.get("path")
+    if path:
+        return canonical_repo_root(path)
+    return None
 
 
 def current_branch(repo):
@@ -132,27 +187,71 @@ def check_and_mark_stalls(state):
 
 # ── agent launch ───────────────────────────────────────────────────────────────
 
-def build_agent_cmd(agent, task):
-    if agent == "claude":
-        return [
-            "claude",
-            "--permission-mode", "bypassPermissions",
-            "--append-system-prompt", GUARDRAIL_PROMPT,
-            task,
-        ]
-    elif agent == "cursor":
+def _resolve_model(model):
+    """Expand shorthand (haiku/sonnet/opus) to full model ID, or pass through a full ID."""
+    if not model:
+        return None
+    return MODEL_ALIASES.get(model.lower(), model)
+
+
+def _load_agent_def(agent_name):
+    """Read ~/.claude/agents/<name>.md. Returns (system_prompt_body, model_from_frontmatter)."""
+    agent_file = AGENTS_DIR / f"{agent_name}.md"
+    if not agent_file.exists():
+        return None, None
+    content = agent_file.read_text()
+    model = None
+    body = content
+    if content.startswith("---"):
+        try:
+            end = content.index("---", 3)
+            frontmatter = content[3:end]
+            body = content[end + 3:].strip()
+            for line in frontmatter.splitlines():
+                if line.startswith("model:"):
+                    model = line.split(":", 1)[1].strip()
+                    break
+        except ValueError:
+            pass
+    return body, model
+
+
+def build_agent_cmd(agent, task, model=None):
+    if agent == "cursor":
         return ["cursor-agent", task]
-    elif agent == "copilot":
+    if agent == "copilot":
         return ["gh", "copilot", "suggest", "-t", "shell", task]
-    else:
+
+    # For "claude" or any named agent definition in ~/.claude/agents/
+    agent_body, file_model = (None, None) if agent == "claude" else _load_agent_def(agent)
+    if agent != "claude" and agent_body is None:
+        # Unknown custom agent — attempt to run as a bare command
         return [agent, task]
+
+    effective_model = _resolve_model(model or file_model)
+
+    # Prepend agent definition body before the guardrail so the agent's
+    # persona/instructions come first, guardrail constraints come last.
+    system_prompt = (
+        (agent_body + "\n\n" + GUARDRAIL_PROMPT) if agent_body else GUARDRAIL_PROMPT
+    )
+
+    cmd = [
+        "claude",
+        "--permission-mode", "bypassPermissions",
+        "--append-system-prompt", system_prompt,
+    ]
+    if effective_model:
+        cmd += ["--model", effective_model]
+    cmd.append(task)
+    return cmd
 
 
 def launch_worktree(wt):
     """Create git worktree, write launcher script, start tmux session."""
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     wt_id = wt["id"]
-    repo = wt["repo"]
+    repo = repo_cwd(wt)
     wt_path = wt["path"]
     branch = wt["branch"]
     log_file = LOGS_DIR / f"{wt_id}.log"
@@ -161,12 +260,12 @@ def launch_worktree(wt):
 
     # Create the git worktree
     subprocess.run(
-        ["git", "worktree", "add", "-b", branch, wt_path],
+        ["git", "worktree", "add", "-b", branch, wt_path, wt["base_branch"]],
         cwd=repo, check=True,
     )
 
     # Build the agent command with proper quoting
-    agent_cmd_parts = build_agent_cmd(wt["agent"], wt["task"])
+    agent_cmd_parts = build_agent_cmd(wt["agent"], wt["task"], wt.get("model"))
     quoted_cmd = " ".join(shlex.quote(a) for a in agent_cmd_parts)
 
     # Write launcher script
@@ -218,8 +317,9 @@ def _dequeue(state):
 # ── commands ───────────────────────────────────────────────────────────────────
 
 def cmd_create(args):
-    repo = git_root(args.repo)
-    if not repo:
+    spawn_root = git_root(args.repo)
+    repo = canonical_repo_root(args.repo or ".")
+    if not spawn_root or not repo:
         print(
             "ERROR: not a git repository. Concurrent execution requires git.\n"
             "Falling back to sequential execution.",
@@ -236,7 +336,7 @@ def cmd_create(args):
         branch = f"{branch}-{wt_id}"
 
     wt_path = os.path.join(repo, ".worktrees", wt_id)
-    base_branch = current_branch(repo)
+    base_branch = current_branch(spawn_root)
 
     lock = _acquire_lock()
     try:
@@ -253,6 +353,7 @@ def cmd_create(args):
             "repo": repo,
             "base_branch": base_branch,
             "agent": args.agent,
+            "model": args.model,
             "tmux_session": wt_id,
             "status": status,
             "created_at": now_iso(),
@@ -300,7 +401,7 @@ def cmd_list(args):
         print(json.dumps(state, indent=2))
         return
 
-    repo_filter = git_root(args.repo) if args.repo else None
+    repo_filter = canonical_repo_root(args.repo) if args.repo else None
     wts = [w for w in state["worktrees"] if not repo_filter or w["repo"] == repo_filter]
 
     if not wts:
@@ -399,19 +500,22 @@ def cmd_cancel(args):
             print(f"ERROR: {args.id} not found", file=sys.stderr)
             sys.exit(1)
 
+        repo = repo_cwd(wt)
+
         if wt["status"] in ("running", "stalled"):
             subprocess.run(["tmux", "kill-session", "-t", args.id], capture_output=True)
 
-        if os.path.exists(wt["path"]):
+        if repo and os.path.exists(wt["path"]):
             subprocess.run(
                 ["git", "worktree", "remove", "--force", wt["path"]],
-                cwd=wt["repo"], capture_output=True,
+                cwd=repo, capture_output=True,
             )
         # Delete the branch
-        subprocess.run(
-            ["git", "branch", "-D", wt["branch"]],
-            cwd=wt["repo"], capture_output=True,
-        )
+        if repo:
+            subprocess.run(
+                ["git", "branch", "-D", wt["branch"]],
+                cwd=repo, capture_output=True,
+            )
 
         wt["status"] = "cancelled"
         wt["completed_at"] = now_iso()
@@ -428,6 +532,7 @@ def cmd_cancel(args):
 def cmd_complete(args):
     """Internal: called by the launcher script when the agent process exits."""
     lock = _acquire_lock()
+    wt = None
     try:
         state = load_state()
         wt = find_wt(state, args.id)
@@ -439,6 +544,15 @@ def cmd_complete(args):
         save_state(state)
     finally:
         lock.close()
+
+    # Auto-remove the worktree directory once the agent exits — keeps .worktrees/ clean.
+    # The branch ref and state entry remain until explicit `cleanup` is run.
+    repo = repo_cwd(wt) if wt else None
+    if repo and wt and os.path.exists(wt["path"]):
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", wt["path"]],
+            cwd=repo, capture_output=True,
+        )
 
     result = "COMPLETED" if args.exit_code == 0 else f"FAILED (exit {args.exit_code})"
     print(f"{result}: {args.id}")
@@ -456,7 +570,10 @@ def cmd_consolidate(args):
         print("No completed worktrees to consolidate.")
         return
 
-    repos = {w["repo"] for w in wts}
+    repos = {repo_cwd(w) for w in wts}
+    if None in repos:
+        print("ERROR: unable to resolve repo for one or more worktrees.", file=sys.stderr)
+        sys.exit(1)
     if len(repos) > 1:
         print("ERROR: worktrees span multiple repos — consolidate each repo separately.", file=sys.stderr)
         sys.exit(1)
@@ -531,11 +648,11 @@ def cmd_consolidate(args):
             if os.path.exists(wt["path"]):
                 subprocess.run(
                     ["git", "worktree", "remove", "--force", wt["path"]],
-                    cwd=wt["repo"], capture_output=True,
+                    cwd=repo_cwd(wt), capture_output=True,
                 )
             subprocess.run(
                 ["git", "branch", "-D", wt["branch"]],
-                cwd=wt["repo"], capture_output=True,
+                cwd=repo_cwd(wt), capture_output=True,
             )
             wt["status"] = "consolidated"
         save_state(state)
@@ -559,14 +676,22 @@ def cmd_cleanup(args):
         state = load_state()
         removed = []
         for wt in state["worktrees"]:
-            if wt["status"] not in ("consolidated", "cancelled"):
+            if wt["status"] not in ("consolidated", "cancelled", "failed", "completed"):
                 continue
-            if os.path.exists(wt["path"]):
+            repo = repo_cwd(wt)
+            # Path may already be gone (auto-removed on completion), but try anyway
+            if repo and os.path.exists(wt["path"]):
                 subprocess.run(
                     ["git", "worktree", "remove", "--force", wt["path"]],
-                    cwd=wt["repo"], capture_output=True,
+                    cwd=repo, capture_output=True,
                 )
-            # Remove log and launch script
+            # Delete the branch — consolidated/cancelled already did this, but -D is idempotent;
+            # failed and completed branches are cleaned up here for the first time.
+            if repo:
+                subprocess.run(
+                    ["git", "branch", "-D", wt["branch"]],
+                    cwd=repo, capture_output=True,
+                )
             for f in [LOGS_DIR / f"{wt['id']}.log", LOGS_DIR / f"{wt['id']}-launch.sh"]:
                 if f.exists():
                     f.unlink()
@@ -594,8 +719,10 @@ def main():
 
     p = sub.add_parser("create", help="Create a worktree and launch an agent")
     p.add_argument("task", help="Task description (passed as initial prompt to agent)")
-    p.add_argument("--agent", default="claude", choices=["claude", "cursor", "copilot"],
-                   help="Agent to use (default: claude)")
+    p.add_argument("--agent", default="claude",
+                   help="Agent to use: claude, cursor, copilot, or a custom name that maps to ~/.claude/agents/<name>.md (default: claude)")
+    p.add_argument("--model", default=None,
+                   help="Model override: haiku, sonnet, opus, or a full model ID. Overrides the model in the agent definition frontmatter.")
     p.add_argument("--repo", default=None, help="Path to git repo (default: cwd)")
     p.add_argument("--branch", default=None, help="Override branch name (default: feat/<slug>)")
 
